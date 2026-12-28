@@ -3,6 +3,7 @@ import asyncio
 
 import pytest
 
+from src.processing import tools as tools_module
 from src.processing.tools import WebSearchTool
 
 _RELATIVE = {"title": "redirect", "href": "/go/v1/AT5gJRYJ", "body": ""}
@@ -15,12 +16,15 @@ def _absolute(n: int) -> dict[str, str]:
 def _search(monkeypatch, *answers):
     """Run the tool against a DDGS that returns these answers, one per call."""
     calls = []
+    backends = []
+    monkeypatch.setenv("HORIZON_WEB_SEARCH_MIN_INTERVAL_SEC", "0")
 
     class FakeDDGS:
         def __init__(self, **kwargs):
             pass
 
-        def text(self, query, max_results):
+        def text(self, query, max_results, backend):
+            backends.append(backend)
             calls.append(max_results)
             return answers[len(calls) - 1]
 
@@ -28,6 +32,7 @@ def _search(monkeypatch, *answers):
     results = asyncio.run(WebSearchTool().execute({"query": "q"}))
     # Over-fetching is what leaves absolute links to choose from.
     assert all(requested == 10 for requested in calls)
+    assert all(selected == "duckduckgo" for selected in backends)
     return [r["url"] for r in results], len(calls)
 
 
@@ -48,13 +53,15 @@ def test_web_search_returns_absolute_links_only(monkeypatch, answers, urls, call
 
 
 def test_web_search_returns_nothing_when_the_retry_raises(monkeypatch) -> None:
+    monkeypatch.setenv("HORIZON_WEB_SEARCH_MIN_INTERVAL_SEC", "0")
+
     class FailingSecondTime:
         calls = 0
 
         def __init__(self, **kwargs):
             pass
 
-        def text(self, query, max_results):
+        def text(self, query, max_results, backend):
             FailingSecondTime.calls += 1
             if FailingSecondTime.calls > 1:
                 raise RuntimeError("rate limited")
@@ -63,7 +70,7 @@ def test_web_search_returns_nothing_when_the_retry_raises(monkeypatch) -> None:
     monkeypatch.setattr("src.processing.tools.DDGS", FailingSecondTime)
 
     assert asyncio.run(WebSearchTool().execute({"query": "q"})) == []
-    assert FailingSecondTime.calls == 2
+    assert FailingSecondTime.calls == 5
 
 
 @pytest.mark.parametrize("seconds_per_answer,timeouts", [(40, [60, 20]), (70, [60])],
@@ -75,13 +82,15 @@ def test_web_search_attempts_share_the_search_timeout(monkeypatch, seconds_per_a
         def __init__(self, **kwargs):
             seen.append(kwargs["timeout"])
 
-        def text(self, query, max_results):
+        def text(self, query, max_results, backend):
             clock[0] += seconds_per_answer
             return [_RELATIVE]
 
     monkeypatch.setattr("src.processing.tools.DDGS", SlowRedirects)
     monkeypatch.setattr("src.processing.tools.monotonic", lambda: clock[0])
     monkeypatch.setenv("HORIZON_WEB_SEARCH_TIMEOUT", "60")
+    monkeypatch.setenv("HORIZON_WEB_SEARCH_MIN_INTERVAL_SEC", "0")
 
-    assert asyncio.run(WebSearchTool().execute({"query": "q"})) == []
+    tools_module._last_search_started = -100.0
+    assert tools_module._search_links("q", 60) == []
     assert seen == timeouts

@@ -311,6 +311,12 @@ continue. Because `asyncio.wait_for` cannot terminate a blocked worker thread,
 process limit relies on the shell's `timeout` command (configured via
 `HORIZON_RUN_TIMEOUT_SEC` in `scripts/daily-run.sh`, default `3600` seconds).
 
+DuckDuckGo searches are serialized and paced by
+`HORIZON_WEB_SEARCH_MIN_INTERVAL_SEC` (default `5` seconds). A 202/rate-limit
+response or rate-limit exception retries with exponential backoff and jitter,
+bounded by the remaining web-search timeout. Relative search links keep the
+existing one-result retry behavior.
+
 ### Historical news search
 
 `history_search` reads the existing `horizon-YYYY-MM-DD*.md` files under your

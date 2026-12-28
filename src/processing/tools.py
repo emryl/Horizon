@@ -2,9 +2,13 @@
 
 import asyncio
 import os
+import random
+import threading
+import time
 from dataclasses import dataclass
 from datetime import timezone
 import logging
+from math import ceil
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -17,6 +21,13 @@ from .history import HistorySearchTool
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_WEB_SEARCH_MIN_INTERVAL_SEC = 5.0
+MAX_WEB_SEARCH_ATTEMPTS = 5
+WEB_SEARCH_BACKOFF_JITTER_SEC = 1.5
+
+_search_lock = threading.Lock()
+_last_search_started = 0.0
+
 
 @dataclass(frozen=True)
 class ToolResult:
@@ -26,20 +37,101 @@ class ToolResult:
     results: list[dict[str, str]]
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.getenv(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_rate_limit_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    class_name = type(exc).__name__.lower()
+    return (
+        "ratelimitexception" in class_name
+        or "202" in message and "ratelimit" in message
+        or "rate limit" in message
+        or "rate-limit" in message
+        or "429" in message
+    )
+
+
+def _wait_for_search_slot(deadline: float) -> bool:
+    """Serialize DDGS calls and enforce the process-wide request floor."""
+    global _last_search_started
+
+    interval = _env_float(
+        "HORIZON_WEB_SEARCH_MIN_INTERVAL_SEC",
+        DEFAULT_WEB_SEARCH_MIN_INTERVAL_SEC,
+    )
+    now = monotonic()
+    wait = max(0.0, interval - (now - _last_search_started))
+    remaining = deadline - now
+    if wait > 0:
+        if wait > remaining:
+            return False
+        time.sleep(wait)
+        now = monotonic()
+    _last_search_started = now
+    return deadline - now >= 0
+
+
 def _search_links(query: str, timeout: float) -> list[dict[str, str]]:
     """Up to three results the summarizer can link.
 
-    Some ``ddgs`` backends (brave) answer with relative ``/go/v1/...`` redirects, so ask for
-    more. Backends are picked at random, so one retry usually reaches another. The retry gets
-    only the time left: a search thread abandoned at the deadline still delays the run's end.
+    DuckDuckGo 202 responses are soft blocks. Serialize calls, pace them, and retry with
+    bounded exponential backoff and jitter. Relative links are retried once for an absolute
+    result.
     """
-    deadline, left = monotonic() + timeout, timeout
-    for _ in range(2):
-        found = DDGS(timeout=max(1, int(left))).text(query, max_results=10) or []
-        linked = [{**r, "href": link} for r in found if (link := http_link(r.get("href", "")))]
-        left = deadline - monotonic()
-        if linked or not found or left <= 0:
-            return linked[:3]
+    deadline = monotonic() + timeout
+
+    with _search_lock:
+        for attempt in range(MAX_WEB_SEARCH_ATTEMPTS):
+            if not _wait_for_search_slot(deadline):
+                return []
+
+            left = deadline - monotonic()
+            if left <= 0:
+                return []
+
+            try:
+                found = DDGS(timeout=max(1, ceil(left))).text(
+                    query,
+                    max_results=10,
+                    backend="duckduckgo",
+                ) or []
+            except Exception as exc:
+                if not _is_rate_limit_error(exc) or attempt >= MAX_WEB_SEARCH_ATTEMPTS - 1:
+                    raise
+                delay = (2 ** attempt) + random.uniform(0, WEB_SEARCH_BACKOFF_JITTER_SEC)
+                remaining = deadline - monotonic()
+                if delay > remaining:
+                    logger.warning(
+                        "web_search rate limited for %r; retry delay %.1fs exceeds "
+                        "%.1fs remaining",
+                        query,
+                        delay,
+                        remaining,
+                    )
+                    return []
+                logger.warning(
+                    "web_search rate limited for %r; retrying in %.1fs (%d/%d)",
+                    query,
+                    delay,
+                    attempt + 1,
+                    MAX_WEB_SEARCH_ATTEMPTS,
+                )
+                time.sleep(delay)
+                continue
+
+            linked = [
+                {**result, "href": link}
+                for result in found
+                if (link := http_link(result.get("href", "")))
+            ]
+            left = deadline - monotonic()
+            if linked or not found or attempt > 0 or left <= 0:
+                return linked[:3]
     return []
 
 
